@@ -17,7 +17,9 @@ Licensed under the MIT License <http://opensource.org/licenses/MIT>.
 #include <inttypes.h>
 #include <stdarg.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include "esp_log.h"
 
 // *************************************************************************
 //  Uncomment line below to fully disable logging, and reduce project size
@@ -51,6 +53,8 @@ template<typename T>
 T thorlog_constrain(T val, T min, T max) {
     return (val < min) ? min : ((val > max) ? max : val);
 }
+
+static constexpr const char* THORLOG_TAG = "ThorLog";
 
 /**
  * ThorPrint - Abstract base class for print output
@@ -429,6 +433,114 @@ public:
     }
 
 private:
+    // ========================================================================
+    // Buffer management helpers
+    // ========================================================================
+
+    void _bufInit()
+    {
+        _bufSize = 256;
+        _bufPos = 0;
+        _buf = static_cast<char*>(malloc(_bufSize));
+        if (_buf) {
+            _buf[0] = '\0';
+        }
+    }
+
+    void _bufEnsure(size_t needed)
+    {
+        if (!_buf) return;
+        while (_bufPos + needed >= _bufSize) {
+            _bufSize *= 2;
+            char* newBuf = static_cast<char*>(realloc(_buf, _bufSize));
+            if (!newBuf) {
+                free(_buf);
+                _buf = nullptr;
+                return;
+            }
+            _buf = newBuf;
+        }
+    }
+
+    void _bufWriteChar(char c)
+    {
+        _bufEnsure(2);
+        if (!_buf) return;
+        _buf[_bufPos++] = c;
+        _buf[_bufPos] = '\0';
+    }
+
+    void _bufWrite(const char* str)
+    {
+        if (!str || !_buf) return;
+        size_t len = strlen(str);
+        _bufEnsure(len + 1);
+        if (!_buf) return;
+        memcpy(_buf + _bufPos, str, len);
+        _bufPos += len;
+        _buf[_bufPos] = '\0';
+    }
+
+    void _bufWriteNum(const char* fmt, ...)
+    {
+        if (!_buf) return;
+        char tmp[68]; // enough for 64-bit binary + prefix
+        va_list a;
+        va_start(a, fmt);
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, a);
+        va_end(a);
+        if (n > 0) {
+            _bufWrite(tmp);
+        }
+    }
+
+    void _bufWriteBinary(unsigned long num)
+    {
+        if (num == 0) {
+            _bufWriteChar('0');
+            return;
+        }
+        char tmp[65];
+        int pos = 64;
+        tmp[pos] = '\0';
+        while (num > 0 && pos > 0) {
+            pos--;
+            tmp[pos] = (num & 1) ? '1' : '0';
+            num >>= 1;
+        }
+        _bufWrite(&tmp[pos]);
+    }
+
+    char* _bufFinish()
+    {
+        char* result = _buf;
+        _buf = nullptr;
+        _bufSize = 0;
+        _bufPos = 0;
+        return result;
+    }
+
+    // ========================================================================
+    // ESP-IDF level mapping
+    // ========================================================================
+
+    static esp_log_level_t _toEspLevel(int level)
+    {
+        switch (level) {
+            case THORLOG_LEVEL_FATAL:   return ESP_LOG_ERROR;
+            case THORLOG_LEVEL_ERROR:   return ESP_LOG_ERROR;
+            case THORLOG_LEVEL_WARNING: return ESP_LOG_WARN;
+            case THORLOG_LEVEL_INFO:    return ESP_LOG_INFO;  // also NOTICE
+            case THORLOG_LEVEL_TRACE:   return ESP_LOG_DEBUG;
+            case THORLOG_LEVEL_VERBOSE: return ESP_LOG_VERBOSE;
+            default:                    return ESP_LOG_INFO;
+        }
+    }
+
+    // ========================================================================
+    // Formatting methods (write to internal buffer)
+    // ========================================================================
+
     void print(const char *format, va_list args)
     {
 #ifndef THORLOG_DISABLE_LOGGING
@@ -443,7 +555,7 @@ private:
             }
             else
             {
-                _logOutput->print(*format);
+                _bufWriteChar(*format);
             }
         }
 #endif
@@ -454,103 +566,93 @@ private:
 #ifndef THORLOG_DISABLE_LOGGING
         if (format == '%')
         {
-            _logOutput->print('%');
+            _bufWriteChar('%');
         }
         else if (format == 's')
         {
             const char *s = va_arg(*args, const char *);
-            _logOutput->print(s);
+            _bufWrite(s);
         }
         else if (format == 'c')
         {
             int c = va_arg(*args, int);
-            _logOutput->print(static_cast<char>(c));
+            _bufWriteChar(static_cast<char>(c));
         }
         else if (format == 'C')
         {
             int c = va_arg(*args, int);
             if (c >= 0x20 && c < 0x7F)
             {
-                _logOutput->print(static_cast<char>(c));
+                _bufWriteChar(static_cast<char>(c));
             }
             else
             {
-                _logOutput->print("0x");
+                _bufWrite("0x");
                 if (c < 0x10)
                 {
-                    _logOutput->print('0');
+                    _bufWriteChar('0');
                 }
-                _logOutput->print(static_cast<unsigned int>(c), THORLOG_HEX);
+                _bufWriteNum("%x", static_cast<unsigned int>(c));
             }
         }
         else if (format == 'd' || format == 'i')
         {
             int d = va_arg(*args, int);
-            _logOutput->print(d);
+            _bufWriteNum("%d", d);
         }
         else if (format == 'l')
         {
             long l = va_arg(*args, long);
-            _logOutput->print(l);
+            _bufWriteNum("%ld", l);
         }
         else if (format == 'u')
         {
             unsigned long u = va_arg(*args, unsigned long);
-            _logOutput->print(u);
+            _bufWriteNum("%lu", u);
         }
         else if (format == 'x')
         {
             unsigned int x = va_arg(*args, unsigned int);
-            _logOutput->print(x, THORLOG_HEX);
+            _bufWriteNum("%x", x);
         }
         else if (format == 'X')
         {
             unsigned long x = va_arg(*args, unsigned long);
-            _logOutput->print("0x");
-            // Print leading zeros for 8 hex digits (32-bit)
-            if (x < 0x10000000UL) _logOutput->print('0');
-            if (x < 0x1000000UL) _logOutput->print('0');
-            if (x < 0x100000UL) _logOutput->print('0');
-            if (x < 0x10000UL) _logOutput->print('0');
-            if (x < 0x1000UL) _logOutput->print('0');
-            if (x < 0x100UL) _logOutput->print('0');
-            if (x < 0x10UL) _logOutput->print('0');
-            _logOutput->print(x, THORLOG_HEX);
+            _bufWrite("0x");
+            _bufWriteNum("%08lx", x);
         }
         else if (format == 'b')
         {
             unsigned int b = va_arg(*args, unsigned int);
-            _logOutput->print(b, THORLOG_BIN);
+            _bufWriteBinary(static_cast<unsigned long>(b));
         }
         else if (format == 'B')
         {
             unsigned int b = va_arg(*args, unsigned int);
-            _logOutput->print("0b");
-            _logOutput->print(b, THORLOG_BIN);
+            _bufWrite("0b");
+            _bufWriteBinary(static_cast<unsigned long>(b));
         }
         else if (format == 't')
         {
             int t = va_arg(*args, int);
-            _logOutput->print(t ? "t" : "f");
+            _bufWrite(t ? "t" : "f");
         }
         else if (format == 'T')
         {
             int t = va_arg(*args, int);
-            _logOutput->print(t ? "true" : "false");
+            _bufWrite(t ? "true" : "false");
         }
         else if (format == 'D' || format == 'F')
         {
             double d = va_arg(*args, double);
-            _logOutput->print(d);
+            _bufWriteNum("%.2f", d);
         }
         else if (format == 'p')
         {
-            // Print pointer address
             void *p = va_arg(*args, void *);
             uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-            _logOutput->print("0x");
-            // Print as appropriate width for the platform
-            _logOutput->print(static_cast<unsigned long>(addr), THORLOG_HEX);
+            _bufWrite("0x");
+            _bufWriteNum("%lx", static_cast<unsigned long>(addr));
         }
 #endif
     }
@@ -563,21 +665,25 @@ private:
         {
             return;
         }
-        if (level < THORLOG_LEVEL_SILENT)
+        if (level < THORLOG_LEVEL_FATAL)
         {
-            level = THORLOG_LEVEL_SILENT;
+            return;
         }
 
+        // Prefix callback still writes through _logOutput for backward compat
         if (_prefix != nullptr)
         {
             _prefix(_logOutput, level);
         }
 
+        // Build the log message into the internal buffer
+        _bufInit();
+
         if (_showLevel)
         {
             static const char levels[] = "FEWITV";
-            _logOutput->print(levels[level - 1]);
-            _logOutput->print(": ");
+            _bufWriteChar(levels[level - 1]);
+            _bufWrite(": ");
         }
 
         va_list args;
@@ -585,13 +691,23 @@ private:
         print(msg, args);
         va_end(args);
 
+        if (cr)
+        {
+            _bufWriteChar('\n');
+        }
+
+        // Emit via ESP-IDF logging
+        char* message = _bufFinish();
+        if (message)
+        {
+            esp_log_write(_toEspLevel(level), THORLOG_TAG, "%s", message);
+            free(message);
+        }
+
+        // Suffix callback still writes through _logOutput for backward compat
         if (_suffix != nullptr)
         {
             _suffix(_logOutput, level);
-        }
-        if (cr)
-        {
-            _logOutput->print(THORLOG_CR);
         }
 #endif
     }
@@ -603,6 +719,11 @@ private:
 
     printfunction _prefix = nullptr;
     printfunction _suffix = nullptr;
+
+    // Internal buffer for building log messages before esp_log_write
+    char* _buf = nullptr;
+    size_t _bufSize = 0;
+    size_t _bufPos = 0;
 #endif
 };
 

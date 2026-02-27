@@ -2,10 +2,10 @@
  * ThorLog ESP-IDF Adapter
  *
  * This header provides an ESP-IDF compatible implementation of the ThorPrint
- * interface, allowing ThorLog to work with ESP-IDF's standard output (printf/stdout).
- *
- * This serves as both a working adapter AND documentation for how users can
- * create their own print adapters for different platforms.
+ * interface. ThorLog's core logging path now writes through ESP-IDF's
+ * esp_log_write() internally, so this adapter is primarily used for
+ * prefix/suffix callbacks (which receive a ThorPrint*) and as documentation
+ * for how users can create their own print adapters for different platforms.
  *
  * ============================================================================
  * USAGE EXAMPLE:
@@ -101,13 +101,10 @@
  * @brief ESP-IDF implementation of ThorPrint using printf/stdout
  *
  * This class implements the ThorPrint interface using ESP-IDF's standard
- * output functions (printf). All output goes to the default UART console.
- *
- * Features:
- * - Support for all numeric bases (decimal, hexadecimal, binary)
- * - Proper handling of signed and unsigned integers
- * - Float/double support
- * - Efficient implementation using printf where possible
+ * output functions (printf). It is used by prefix/suffix callbacks that
+ * receive a ThorPrint* pointer. The core log message formatting now goes
+ * through an internal buffer and is emitted via esp_log_write(), so this
+ * adapter is no longer on the main logging path.
  *
  * Base Values:
  * - THORLOG_DEC (10): Decimal output using %d, %ld, %u, %lu
@@ -347,14 +344,10 @@ private:
  * @brief Global EspIdfPrint instance for convenience
  *
  * This provides a ready-to-use print adapter that can be passed to ThorLog.begin().
- * It is declared inline to avoid multiple definition errors when this header
- * is included in multiple translation units.
+ * While the core logging path now uses esp_log_write() internally, this adapter
+ * is still needed for prefix/suffix callbacks that receive a ThorPrint*.
  *
  * Usage:
  *   ThorLog.begin(THORLOG_LEVEL_VERBOSE, &EspIdfOutput);
- *
- * You can also create your own instances if needed:
- *   EspIdfPrint myOutput;
- *   ThorLog.begin(THORLOG_LEVEL_INFO, &myOutput);
  */
 inline EspIdfPrint EspIdfOutput;
